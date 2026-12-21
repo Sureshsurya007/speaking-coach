@@ -184,16 +184,16 @@ function evaluateEyeToLens(
 
     const dYaw = raw.headYaw - calibration.headYaw;
 
-    // Razor-tight eye-only tolerances relative to personal lens baseline:
-    // - Dropping eyes down slightly to read the screen triggers at +0.095
-    // - Shifting eyes horizontally to scan a line triggers at 0.09
-    const horizTol = 0.09;
-    const downTol = 0.095;
-    const upTol = 0.12;
-    const yawTol = 0.22;
+    // Balanced natural tolerances:
+    // - Keeps watching the webcam lens or upper/main screen green
+    // - Flags noticeably looking down at notes/script or off to the side
+    const horizTol = 0.19;
+    const downTol = 0.19;
+    const upTol = 0.22;
+    const yawTol = 0.26;
 
     const effH = Math.abs(dx);
-    const effDown = Math.max(dDown, Math.min(dDownL, dDownR));
+    const effDown = dDown;
     const isSideways = effH > horizTol || Math.abs(dYaw) > yawTol;
     const isDown = effDown > downTol;
     const isUp = dUp > upTol;
@@ -218,21 +218,21 @@ function evaluateEyeToLens(
       direction,
       deltaH: Number(effH.toFixed(2)),
       deltaV: Number(signedV.toFixed(2)),
-      offsetX: Math.max(-1, Math.min(1, -dx * 4.8)),
-      offsetY: Math.max(-1, Math.min(1, signedV * 4.4)),
+      offsetX: Math.max(-1, Math.min(1, -dx * 2.8)),
+      offsetY: Math.max(-1, Math.min(1, signedV * 2.6)),
     };
   }
 
-  // Before calibration: tighter defaults that still catch clear off-lens glances
+  // Before calibration: balanced defaults
   const dx = raw.gazeX;
   const dy = (raw.downL + raw.downR) / 2 - (raw.upL + raw.upR) / 2;
   const effH = Math.abs(dx);
   const effDown = (raw.downL + raw.downR) / 2;
   const effUp = (raw.upL + raw.upR) / 2;
 
-  const isSideways = effH > 0.15 || Math.abs(raw.headYaw) > 0.22;
-  const isDown = effDown > 0.52;
-  const isUp = effUp > 0.42;
+  const isSideways = effH > 0.21 || Math.abs(raw.headYaw) > 0.26;
+  const isDown = effDown > 0.56;
+  const isUp = effUp > 0.45;
   const isLooking = !isSideways && !isDown && !isUp;
 
   let direction: GazeDirection = 'lens';
@@ -548,7 +548,7 @@ export function useEyeContact(
                 if (currentAwayMs >= SUSTAINED_AWAY_MS) {
                   const xs = awayGazeXHistoryRef.current;
                   const spread = Math.max(...xs) - Math.min(...xs);
-                  if (spread > 0.08) {
+                  if (spread > 0.14) {
                     isReadingNow = true;
                     scriptReadingDetectedRef.current = true;
                   }
@@ -560,7 +560,7 @@ export function useEyeContact(
                 const dir = awayDirectionRef.current;
                 const xs = awayGazeXHistoryRef.current;
                 const spread = xs.length > 1 ? Math.max(...xs) - Math.min(...xs) : 0;
-                const readingFlag = spread > 0.08;
+                const readingFlag = spread > 0.14;
                 if (dir !== 'lens') {
                   eventsRef.current.push({
                     startMs: Math.max(

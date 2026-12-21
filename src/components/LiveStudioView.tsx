@@ -674,11 +674,11 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
                   r={eyeGaugeRadius}
                   fill="none"
                   stroke={
-                    eyeMetrics.status !== 'active'
+                    eyeMetrics.status !== 'active' || !eyeMetrics.hasSamples
                       ? '#94a3b8'
-                      : eyeMetrics.eyeContactPct >= 75
-                      ? '#10b981'
                       : eyeMetrics.eyeContactPct >= 50
+                      ? '#10b981'
+                      : eyeMetrics.eyeContactPct >= 35
                       ? '#f59e0b'
                       : '#f43f5e'
                   }
