@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Camera,
   Eye,
   EyeOff,
   Gauge,
@@ -28,6 +29,41 @@ interface LiveStudioViewProps {
   onCancel: () => void;
 }
 
+const VIDEO_DEVICE_KEY = 'speaking_coach_video_device_v1';
+
+const VIRTUAL_CAMERA_RE =
+  /phone link|link to windows|windows virtual|continuity|iriun|droidcam|camo|obs virtual|snap camera|epoccam|virtual camera/i;
+
+const PREFERRED_PC_CAMERA_RE =
+  /integrated|webcam|internal|built-in|hd camera|hd webcam|usb|facetime|front|user|chicony|logitech|brio|c920|c922/i;
+
+function isVirtualCamera(label: string): boolean {
+  return VIRTUAL_CAMERA_RE.test(label);
+}
+
+function pickPreferredCamera(
+  cameras: MediaDeviceInfo[],
+  savedId: string | null
+): MediaDeviceInfo | undefined {
+  if (!cameras.length) return undefined;
+  if (savedId) {
+    const saved = cameras.find((c) => c.deviceId === savedId);
+    if (saved) return saved;
+  }
+  const physical = cameras.filter((c) => !isVirtualCamera(c.label));
+  if (physical.length > 0) {
+    return (
+      physical.find((c) => PREFERRED_PC_CAMERA_RE.test(c.label)) ?? physical[0]
+    );
+  }
+  return cameras[0];
+}
+
+function shortCameraLabel(label: string, index: number): string {
+  if (!label) return `Camera ${index + 1}`;
+  return label.length > 26 ? `${label.slice(0, 24)}…` : label;
+}
+
 function formatTime(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
@@ -41,12 +77,23 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
   onCancel,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [cameras, setCameras] = useState<MediaDeviceInfo[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(VIDEO_DEVICE_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [showCameraMenu, setShowCameraMenu] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [countdown, setCountdown] = useState<number | null>(3);
   const [flashFiller, setFlashFiller] = useState<string | null>(null);
+  const hasBootstrappedCameraRef = useRef(false);
 
   const timelineRef = useRef<TimeSeriesPoint[]>([]);
   const startMsRef = useRef<number>(0);
@@ -78,26 +125,155 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
     eyeShifts: eyeMetrics.gazeShifts,
   };
 
-  // Request camera + microphone
+  const attachStream = useCallback(async (nextStream: MediaStream) => {
+    // Stop any previous video/audio tracks cleanly
+    if (streamRef.current && streamRef.current !== nextStream) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+    }
+    streamRef.current = nextStream;
+    setStream(nextStream);
+    if (videoRef.current) {
+      videoRef.current.srcObject = nextStream;
+      await videoRef.current.play().catch(() => {});
+    }
+  }, []);
+
+  const openCamera = useCallback(
+    async (deviceId?: string): Promise<MediaStream> => {
+      const videoConstraints: MediaTrackConstraints = deviceId
+        ? {
+            deviceId: { exact: deviceId },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          }
+        : {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            facingMode: 'user',
+          };
+
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: videoConstraints,
+          audio: { echoCancellation: true, noiseSuppression: true },
+        });
+      } catch {
+        // Retry with looser constraints (helps on some phones / webcams)
+        return await navigator.mediaDevices.getUserMedia({
+          video: deviceId ? { deviceId: { exact: deviceId } } : true,
+          audio: true,
+        });
+      }
+    },
+    []
+  );
+
+  // Switch camera live without ending the mock interview
+  const handleSwitchCamera = useCallback(
+    async (deviceId: string) => {
+      setShowCameraMenu(false);
+      setSelectedCameraId(deviceId);
+      try {
+        localStorage.setItem(VIDEO_DEVICE_KEY, deviceId);
+      } catch {
+        // ignore storage errors
+      }
+      try {
+        const nextStream = await openCamera(deviceId);
+        await attachStream(nextStream);
+        setMediaError(null);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Unable to switch to selected camera.';
+        setMediaError(msg);
+      }
+    },
+    [attachStream, openCamera]
+  );
+
+  // Request camera + microphone, automatically preferring a physical PC webcam over Phone Link
   useEffect(() => {
-    let activeStream: MediaStream | null = null;
     let cancelled = false;
 
     async function startMedia() {
       try {
-        activeStream = await navigator.mediaDevices.getUserMedia({
-          video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
-          audio: { echoCancellation: true, noiseSuppression: true },
-        });
+        // Check saved preference first
+        let savedId: string | null = null;
+        try {
+          savedId = localStorage.getItem(VIDEO_DEVICE_KEY);
+        } catch {
+          savedId = null;
+        }
+
+        // Pre-enumerate to see if labels are already available (returning user)
+        const initialDevices = await navigator.mediaDevices
+          .enumerateDevices()
+          .catch(() => []);
+        const initialCams = initialDevices.filter((d) => d.kind === 'videoinput');
+        const preferredBefore = pickPreferredCamera(initialCams, savedId);
+
+        let activeStream = await openCamera(
+          preferredBefore?.label ? preferredBefore.deviceId : undefined
+        );
         if (cancelled) {
           activeStream.getTracks().forEach((t) => t.stop());
           return;
         }
-        setStream(activeStream);
-        if (videoRef.current) {
-          videoRef.current.srcObject = activeStream;
-          await videoRef.current.play().catch(() => {});
+
+        // Now that permission is granted, enumerate again to get full camera labels
+        const allDevices = await navigator.mediaDevices
+          .enumerateDevices()
+          .catch(() => []);
+        const camList = allDevices.filter((d) => d.kind === 'videoinput');
+        setCameras(camList);
+
+        const activeVideoTrack = activeStream.getVideoTracks()[0];
+        const activeLabel = activeVideoTrack?.label ?? '';
+        const activeDeviceId = activeVideoTrack?.getSettings()?.deviceId ?? '';
+
+        // Auto-switch off Windows Phone Link / virtual cameras if a real PC webcam exists
+        if (!hasBootstrappedCameraRef.current && camList.length > 1) {
+          hasBootstrappedCameraRef.current = true;
+          const savedMatches = savedId
+            ? camList.find((c) => c.deviceId === savedId)
+            : undefined;
+          const bestCam = savedMatches ?? pickPreferredCamera(camList, null);
+
+          const shouldSwitch =
+            bestCam &&
+            bestCam.deviceId !== activeDeviceId &&
+            (savedMatches !== undefined || isVirtualCamera(activeLabel));
+
+          if (shouldSwitch && bestCam) {
+            try {
+              const betterStream = await openCamera(bestCam.deviceId);
+              if (!cancelled) {
+                activeStream.getTracks().forEach((t) => t.stop());
+                activeStream = betterStream;
+                setSelectedCameraId(bestCam.deviceId);
+                try {
+                  localStorage.setItem(VIDEO_DEVICE_KEY, bestCam.deviceId);
+                } catch {
+                  // ignore
+                }
+              } else {
+                betterStream.getTracks().forEach((t) => t.stop());
+              }
+            } catch {
+              // Keep initial stream if switching fails
+            }
+          } else if (activeDeviceId) {
+            setSelectedCameraId(activeDeviceId);
+          }
+        } else if (activeDeviceId) {
+          setSelectedCameraId(activeDeviceId);
         }
+
+        if (cancelled) {
+          activeStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        await attachStream(activeStream);
       } catch (err) {
         if (!cancelled) {
           const msg =
@@ -114,11 +290,12 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
 
     return () => {
       cancelled = true;
-      if (activeStream) {
-        activeStream.getTracks().forEach((t) => t.stop());
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
       }
     };
-  }, []);
+  }, [attachStream, openCamera]);
 
   // 3-2-1 countdown once media stream is ready
   useEffect(() => {
@@ -171,7 +348,10 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
 
   const handleFinish = () => {
     setIsRecording(false);
-    if (stream) {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    } else if (stream) {
       stream.getTracks().forEach((t) => t.stop());
     }
 
@@ -285,6 +465,39 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            {cameras.length > 0 && (
+              <div className="camera-switcher-wrap">
+                <button
+                  type="button"
+                  className="btn btn-ghost-dark btn-sm"
+                  onClick={() => setShowCameraMenu((v) => !v)}
+                  title="Switch camera (PC webcam / phone / external)"
+                >
+                  <Camera size={14} />
+                  <span className="cam-btn-label">Camera</span>
+                </button>
+                {showCameraMenu && (
+                  <div className="camera-menu">
+                    <div className="camera-menu-title">Select Camera</div>
+                    {cameras.map((cam, idx) => {
+                      const active = cam.deviceId === selectedCameraId;
+                      const virt = isVirtualCamera(cam.label);
+                      return (
+                        <button
+                          key={cam.deviceId || idx}
+                          type="button"
+                          className={`camera-menu-item ${active ? 'camera-menu-item-active' : ''}`}
+                          onClick={() => handleSwitchCamera(cam.deviceId)}
+                        >
+                          <span>{shortCameraLabel(cam.label, idx)}</span>
+                          {virt && <span className="cam-tag-virt">Phone / Virtual</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
             <button className="btn btn-ghost-dark btn-sm" onClick={onCancel}>
               Cancel
             </button>
