@@ -148,10 +148,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               value={draft.geminiModel}
               onChange={(e) => setDraft({ ...draft, geminiModel: e.target.value })}
             >
-              <option value="gemini-2.5-flash">gemini-2.5-flash (Recommended)</option>
-              <option value="gemini-2.0-flash">gemini-2.0-flash</option>
-              <option value="gemini-1.5-pro">gemini-1.5-pro</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Recommended · Fast)</option>
+              <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+              <option value="gemini-3.8-flash">gemini-3.8-flash</option>
             </select>
+            <p className="field-hint mt-1">
+              If a model is unavailable for your key, Cadence automatically picks an available Flash model.
+            </p>
           </div>
 
           <div className="modal-footer">

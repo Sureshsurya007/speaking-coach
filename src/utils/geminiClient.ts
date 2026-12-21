@@ -1,11 +1,71 @@
 import type { AiFeedback, SessionSummary } from '../types';
 
+const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+
+async function callGeminiModel(
+  model: string,
+  apiKey: string,
+  prompt: string
+): Promise<Response> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model
+  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  return fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: {
+        temperature: 0.4,
+        responseMimeType: 'application/json',
+      },
+    }),
+  });
+}
+
+async function discoverFallbackModel(
+  apiKey: string,
+  excludeModel: string
+): Promise<string | null> {
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    const models: Array<{
+      name?: string;
+      supportedGenerationMethods?: string[];
+    }> = Array.isArray(data?.models) ? data.models : [];
+
+    const candidates = models
+      .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+      .map((m) => (m.name || '').replace(/^models\//, ''))
+      .filter((name) => name && name !== excludeModel && name.startsWith('gemini-'));
+
+    // Prefer flash-lite / flash models (avoid deprecated 1.x/2.0/2.5 unless nothing else exists)
+    const preferred =
+      candidates.find((n) => n.includes('3.5-flash-lite')) ||
+      candidates.find((n) => n.includes('3.8-flash')) ||
+      candidates.find((n) => n.includes('3.6-flash')) ||
+      candidates.find((n) => n.includes('flash-lite') && !n.includes('2.0') && !n.includes('2.5')) ||
+      candidates.find((n) => n.includes('flash') && !n.includes('1.5') && !n.includes('2.0') && !n.includes('2.5') && !n.includes('image') && !n.includes('audio')) ||
+      candidates.find((n) => n.includes('flash'));
+
+    return preferred ?? candidates[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function generateGeminiFeedback(
   session: SessionSummary,
   apiKey: string,
-  model = 'gemini-2.5-flash'
+  model = DEFAULT_MODEL
 ): Promise<AiFeedback> {
-  if (!apiKey.trim()) {
+  const cleanKey = apiKey.trim();
+  if (!cleanKey) {
     throw new Error('Please add your Gemini API key in Settings first.');
   }
 
@@ -40,27 +100,26 @@ Transcript:
 ${fullTranscript}
 """`;
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent?key=${encodeURIComponent(apiKey.trim())}`;
+  const initialModel = model.trim() || DEFAULT_MODEL;
+  let response = await callGeminiModel(initialModel, cleanKey, prompt);
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.4,
-        responseMimeType: 'application/json',
-      },
-    }),
-  });
+  // Auto-fallback if the configured model is deprecated / 404 for this API key
+  if (response.status === 404) {
+    const fallbackModel = await discoverFallbackModel(cleanKey, initialModel);
+    if (fallbackModel) {
+      response = await callGeminiModel(fallbackModel, cleanKey, prompt);
+    }
+  }
 
   if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(
-      `Gemini API error (${response.status}). Check your API key or model name. ${errText.slice(0, 160)}`
-    );
+    let errDetail = '';
+    try {
+      const errJson = await response.json();
+      errDetail = errJson?.error?.message ?? JSON.stringify(errJson);
+    } catch {
+      errDetail = await response.text().catch(() => '');
+    }
+    throw new Error(`Gemini API error (${response.status}): ${errDetail}`);
   }
 
   const data = await response.json();
