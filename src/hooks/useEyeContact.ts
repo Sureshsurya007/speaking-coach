@@ -5,8 +5,8 @@ import type { EyeContactStatus, GazeAwayEvent } from '../types';
 export type GazeDirection = 'lens' | 'down' | 'left' | 'right' | 'up';
 
 export interface GazeCalibration {
-  irisX: number;
-  irisY: number;
+  gazeX: number;
+  gazeY: number;
   headYaw: number;
   headPitch: number;
 }
@@ -19,8 +19,8 @@ export interface EyeContactMetrics {
   rollingPct: number;
   gazeShifts: number;
   gazeDirection: GazeDirection;
-  awayDurationSec: number; // continuous seconds currently away from lens
-  screenLookCount: number; // sustained look-aways > 1.2s
+  awayDurationSec: number;
+  screenLookCount: number;
   longestLookAwaySec: number;
   isReadingScript: boolean;
   scriptReadingDetected: boolean;
@@ -40,27 +40,33 @@ function dist(a: { x: number; y: number }, b: { x: number; y: number }) {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-interface RawGazeSample {
-  irisX: number;
-  irisY: number;
-  headYaw: number;
-  headPitch: number;
-  hasIris: boolean;
+interface BlendshapeCategory {
+  categoryName: string;
+  score: number;
 }
 
+interface RawGazeSample {
+  /** Signed horizontal eye gaze (-1 = viewer's left, +1 = viewer's right) */
+  gazeX: number;
+  /** Signed vertical eye gaze (-1 = up, +1 = down at screen) */
+  gazeY: number;
+  headYaw: number;
+  headPitch: number;
+  source: 'blendshapes' | 'iris';
+  /** Raw horizontal/vertical magnitude from ARKit neural blendshapes */
+  horizStrength: number;
+  downStrength: number;
+  upStrength: number;
+}
+
+/**
+ * Extracts gaze using MediaPipe's neural ARKit eye-gaze blendshapes (immune to
+ * mirroring / landmark-ordering sign bugs) plus safe head-pose orientation.
+ */
 function extractRawGaze(
-  landmarks: Array<{ x: number; y: number; z: number }>
+  landmarks: Array<{ x: number; y: number; z: number }>,
+  categories?: BlendshapeCategory[]
 ): RawGazeSample {
-  const lOuter = landmarks[33];
-  const lInner = landmarks[133];
-  const rInner = landmarks[362];
-  const rOuter = landmarks[263];
-
-  const lTop = landmarks[159];
-  const lBottom = landmarks[145];
-  const rTop = landmarks[386];
-  const rBottom = landmarks[374];
-
   const noseTip = landmarks[1];
   const forehead = landmarks[10];
   const chin = landmarks[152];
@@ -76,29 +82,89 @@ function extractRawGaze(
   const faceMidY = (forehead.y + chin.y) / 2;
   const headPitch = (noseTip.y - faceMidY) / (faceHeight * 0.5);
 
-  let irisX = 0.5;
-  let irisY = 0.4;
-  const hasIris = landmarks.length >= 474;
+  // Primary path: MediaPipe neural eye-gaze blendshapes (far more accurate!)
+  if (categories && categories.length > 0) {
+    const score = (name: string) =>
+      categories.find((c) => c.categoryName === name)?.score ?? 0;
 
-  if (hasIris) {
-    const lIris = landmarks[468];
-    const rIris = landmarks[473];
+    const lookDownL = score('eyeLookDownLeft');
+    const lookDownR = score('eyeLookDownRight');
+    const lookUpL = score('eyeLookUpLeft');
+    const lookUpR = score('eyeLookUpRight');
+    const lookInL = score('eyeLookInLeft');
+    const lookOutL = score('eyeLookOutLeft');
+    const lookInR = score('eyeLookInRight');
+    const lookOutR = score('eyeLookOutRight');
 
-    const lRatioX = (lIris.x - lOuter.x) / Math.max(lInner.x - lOuter.x, 0.001);
-    const rRatioX = (rIris.x - rInner.x) / Math.max(rOuter.x - rInner.x, 0.001);
-    irisX = (lRatioX + rRatioX) / 2;
+    // Looking to the camera's left vs right combines both eyes coherently
+    const lookSideA = (lookOutL + lookInR) / 2;
+    const lookSideB = (lookInL + lookOutR) / 2;
+    const gazeX = lookSideB - lookSideA; // signed (-1..1)
 
-    const lRatioY = (lIris.y - lTop.y) / Math.max(lBottom.y - lTop.y, 0.001);
-    const rRatioY = (rIris.y - rTop.y) / Math.max(rBottom.y - rTop.y, 0.001);
-    irisY = (lRatioY + rRatioY) / 2;
+    const downStrength = (lookDownL + lookDownR) / 2;
+    const upStrength = (lookUpL + lookUpR) / 2;
+    const gazeY = downStrength - upStrength; // positive = looking down at screen
+
+    const horizStrength = Math.max(lookSideA, lookSideB);
+
+    return {
+      gazeX,
+      gazeY,
+      headYaw,
+      headPitch,
+      source: 'blendshapes',
+      horizStrength,
+      downStrength,
+      upStrength,
+    };
   }
 
-  return { irisX, irisY, headYaw, headPitch, hasIris };
+  // Fallback path: safe abs()-based iris ratio (never divides by negative!)
+  let gazeX = 0;
+  let gazeY = 0;
+  if (landmarks.length >= 474) {
+    const lIris = landmarks[468];
+    const rIris = landmarks[473];
+    const lOuter = landmarks[33];
+    const lInner = landmarks[133];
+    const rInner = landmarks[362];
+    const rOuter = landmarks[263];
+    const lTop = landmarks[159];
+    const lBot = landmarks[145];
+    const rTop = landmarks[386];
+    const rBot = landmarks[374];
+
+    const eyeSpanL = Math.max(Math.abs(lInner.x - lOuter.x), 0.001);
+    const eyeMidXL = (lInner.x + lOuter.x) / 2;
+    const eyeSpanR = Math.max(Math.abs(rOuter.x - rInner.x), 0.001);
+    const eyeMidXR = (rInner.x + rOuter.x) / 2;
+
+    gazeX = (((lIris.x - eyeMidXL) / eyeSpanL) + ((rIris.x - eyeMidXR) / eyeSpanR)) / 2 * 2;
+
+    const eyeHL = Math.max(Math.abs(lBot.y - lTop.y), 0.001);
+    const eyeMidYL = (lTop.y + lBot.y) / 2;
+    const eyeHR = Math.max(Math.abs(rBot.y - rTop.y), 0.001);
+    const eyeMidYR = (rTop.y + rBot.y) / 2;
+
+    gazeY = (((lIris.y - eyeMidYL) / eyeHL) + ((rIris.y - eyeMidYR) / eyeHR)) / 2 * 2;
+  }
+
+  return {
+    gazeX,
+    gazeY,
+    headYaw,
+    headPitch,
+    source: 'iris',
+    horizStrength: Math.abs(gazeX),
+    downStrength: Math.max(0, gazeY),
+    upStrength: Math.max(0, -gazeY),
+  };
 }
 
 /**
- * Strict eye-to-camera evaluator.
- * Designed to catch looking down/sideways at a script on screen, not just big head turns.
+ * Evaluates true eye-to-camera lens contact.
+ * Tolerates slight forward head lean when eyes stay locked on the lens (pic #2),
+ * while strictly catching sideways/downward eye drift (pic #1 / script reading).
  */
 function evaluateStrictGaze(
   raw: RawGazeSample,
@@ -109,56 +175,79 @@ function evaluateStrictGaze(
   offsetX: number;
   offsetY: number;
 } {
-  // Expected lens-centered baseline (calibrated if user clicked Calibrate, otherwise strict webcam defaults)
-  const baseIrisX = calibration ? calibration.irisX : 0.5;
-  const baseIrisY = calibration ? calibration.irisY : 0.39; // looking directly at top-bezel lens lifts iris slightly
-  const baseYaw = calibration ? calibration.headYaw : 0.0;
-  const basePitch = calibration ? calibration.headPitch : 0.04;
+  const baseX = calibration ? calibration.gazeX : 0;
+  const baseY = calibration ? calibration.gazeY : 0;
+  const baseYaw = calibration ? calibration.headYaw : 0;
 
+  // Relative eye gaze delta (mirrored display X matches viewer perspective)
+  const dx = raw.gazeX - baseX;
+  const dy = raw.gazeY - baseY;
   const dYaw = raw.headYaw - baseYaw;
-  const dPitch = raw.headPitch - basePitch;
-  const dIrisX = raw.hasIris ? raw.irisX - baseIrisX : 0;
-  const dIrisY = raw.hasIris ? raw.irisY - baseIrisY : 0;
 
-  // Tight iris-weighted deviation (catches eye-only reading on screen even when head stays still!)
-  const combinedX = raw.hasIris ? dIrisX * 0.72 + dYaw * 0.28 : dYaw;
-  const combinedY = raw.hasIris ? dIrisY * 0.74 + dPitch * 0.26 : dPitch;
+  if (raw.source === 'blendshapes') {
+    // Tight thresholds tuned for true eye-to-lens contact:
+    // - Sideways eye look > 0.22 (catches glancing at chat/notes on left or right)
+    // - Downward eye look > 0.30 (catches reading text below the camera on screen)
+    // - Upward eye look > 0.34
+    // - Turned head yaw > 0.24
+    const horizThresh = calibration ? 0.18 : 0.22;
+    const downThresh = calibration ? 0.24 : 0.30;
+    const upThresh = calibration ? 0.28 : 0.34;
+    const yawThresh = calibration ? 0.20 : 0.24;
 
-  // Strict thresholds (calibrated mode is even tighter)
-  const maxIrisX = calibration ? 0.08 : 0.095;
-  const maxIrisDown = calibration ? 0.09 : 0.11; // looking down at screen / notes
-  const maxIrisUp = calibration ? 0.1 : 0.12;
-  const maxYaw = calibration ? 0.16 : 0.18;
-  const maxPitchDown = calibration ? 0.13 : 0.15;
-  const maxPitchUp = calibration ? 0.14 : 0.16;
+    const effHoriz = Math.abs(dx);
+    const effDown = calibration ? Math.max(0, dy) : raw.downStrength;
+    const effUp = calibration ? Math.max(0, -dy) : raw.upStrength;
 
-  const lookingHorizontally =
-    Math.abs(dYaw) <= maxYaw && (!raw.hasIris || Math.abs(dIrisX) <= maxIrisX);
-  const lookingVertically =
-    dPitch <= maxPitchDown &&
-    dPitch >= -maxPitchUp &&
-    (!raw.hasIris || (dIrisY <= maxIrisDown && dIrisY >= -maxIrisUp));
+    const isSideways = effHoriz > horizThresh || Math.abs(dYaw) > yawThresh;
+    const isDown = effDown > downThresh;
+    const isUp = effUp > upThresh;
 
-  const isLooking = lookingHorizontally && lookingVertically;
+    const isLooking = !isSideways && !isDown && !isUp;
+
+    let direction: GazeDirection = 'lens';
+    if (!isLooking) {
+      if (isSideways && effHoriz >= effDown) {
+        direction = (dx !== 0 ? dx : dYaw) < 0 ? 'right' : 'left';
+      } else if (isDown) {
+        direction = 'down';
+      } else if (isUp) {
+        direction = 'up';
+      } else {
+        direction = dYaw < 0 ? 'right' : 'left';
+      }
+    }
+
+    // Scale reticle dot smoothly so locked eyes sit dead-center inside the dashed green ring
+    return {
+      isLooking,
+      direction,
+      offsetX: Math.max(-1, Math.min(1, -dx * 2.2)),
+      offsetY: Math.max(-1, Math.min(1, dy * 1.9)),
+    };
+  }
+
+  // Fallback iris mode
+  const isLooking =
+    Math.abs(dx) < 0.20 &&
+    dy < 0.24 &&
+    dy > -0.28 &&
+    Math.abs(dYaw) < 0.22;
 
   let direction: GazeDirection = 'lens';
   if (!isLooking) {
-    if (dIrisY > maxIrisDown || dPitch > maxPitchDown) {
-      direction = 'down';
-    } else if (dIrisY < -maxIrisUp || dPitch < -maxPitchUp) {
-      direction = 'up';
-    } else if (combinedX < 0) {
-      direction = 'left';
+    if (Math.abs(dx) >= Math.abs(dy)) {
+      direction = dx < 0 ? 'right' : 'left';
     } else {
-      direction = 'right';
+      direction = dy > 0 ? 'down' : 'up';
     }
   }
 
   return {
     isLooking,
     direction,
-    offsetX: Math.max(-1, Math.min(1, combinedX * 8.5)),
-    offsetY: Math.max(-1, Math.min(1, combinedY * 7.5)),
+    offsetX: Math.max(-1, Math.min(1, -dx * 2.5)),
+    offsetY: Math.max(-1, Math.min(1, dy * 2.5)),
   };
 }
 
@@ -189,7 +278,6 @@ export function useEyeContact(
   const calibrationRef = useRef<GazeCalibration | null>(null);
   const lastRawRef = useRef<RawGazeSample | null>(null);
 
-  // Accumulated session stats
   const sessionStartRef = useRef(0);
   const totalSamplesRef = useRef(0);
   const lookingSamplesRef = useRef(0);
@@ -199,10 +287,9 @@ export function useEyeContact(
   const lastStateChangeRef = useRef(0);
   const lastUiUpdateRef = useRef(0);
 
-  // Sustained look-away & reading-pattern tracking
   const awayStartMsRef = useRef<number | null>(null);
   const awayDirectionRef = useRef<GazeDirection>('down');
-  const awayIrisXHistoryRef = useRef<number[]>([]);
+  const awayGazeXHistoryRef = useRef<number[]>([]);
   const eventsRef = useRef<GazeAwayEvent[]>([]);
   const screenLookCountRef = useRef(0);
   const longestLookAwayMsRef = useRef(0);
@@ -212,8 +299,8 @@ export function useEyeContact(
     const raw = lastRawRef.current;
     if (!raw) return false;
     calibrationRef.current = {
-      irisX: raw.irisX,
-      irisY: raw.irisY,
+      gazeX: raw.gazeX,
+      gazeY: raw.gazeY,
       headYaw: raw.headYaw,
       headPitch: raw.headPitch,
     };
@@ -230,7 +317,7 @@ export function useEyeContact(
     gazeShiftsRef.current = 0;
     lastStateChangeRef.current = 0;
     awayStartMsRef.current = null;
-    awayIrisXHistoryRef.current = [];
+    awayGazeXHistoryRef.current = [];
     eventsRef.current = [];
     screenLookCountRef.current = 0;
     longestLookAwayMsRef.current = 0;
@@ -253,7 +340,6 @@ export function useEyeContact(
   }, []);
 
   const getFinalGazeSnapshot = useCallback(() => {
-    // Close any open look-away window at finish
     const now = performance.now();
     if (awayStartMsRef.current !== null) {
       const durationMs = now - awayStartMsRef.current;
@@ -261,21 +347,28 @@ export function useEyeContact(
         const dir = awayDirectionRef.current;
         if (dir !== 'lens') {
           eventsRef.current.push({
-            startMs: Math.max(0, Math.round(awayStartMsRef.current - sessionStartRef.current)),
+            startMs: Math.max(
+              0,
+              Math.round(awayStartMsRef.current - (sessionStartRef.current || now))
+            ),
             durationMs: Math.round(durationMs),
             direction: dir,
             isReadingPattern: scriptReadingDetectedRef.current,
           });
           screenLookCountRef.current += 1;
-          longestLookAwayMsRef.current = Math.max(longestLookAwayMsRef.current, durationMs);
+          longestLookAwayMsRef.current = Math.max(
+            longestLookAwayMsRef.current,
+            durationMs
+          );
         }
       }
     }
     const total = Math.max(totalSamplesRef.current, 1);
     return {
-      eyeContactPct: totalSamplesRef.current > 0
-        ? Math.round((lookingSamplesRef.current / total) * 100)
-        : 0,
+      eyeContactPct:
+        totalSamplesRef.current > 0
+          ? Math.round((lookingSamplesRef.current / total) * 100)
+          : 0,
       gazeShifts: gazeShiftsRef.current,
       screenLookCount: screenLookCountRef.current,
       longestLookAwaySec: Number((longestLookAwayMsRef.current / 1000).toFixed(1)),
@@ -284,26 +377,27 @@ export function useEyeContact(
     };
   }, []);
 
-  // Load MediaPipe FaceLandmarker once
+  // Load MediaPipe FaceLandmarker with neural eye-gaze blendshapes ENABLED
   useEffect(() => {
     let cancelled = false;
 
     async function init() {
-      try {
+      const createLandmarker = async (delegate: 'GPU' | 'CPU') => {
         const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_CDN);
-        if (cancelled) return;
-
-        const landmarker = await FaceLandmarker.createFromOptions(vision, {
+        return FaceLandmarker.createFromOptions(vision, {
           baseOptions: {
             modelAssetPath: FACE_LANDMARKER_MODEL,
-            delegate: 'GPU',
+            delegate,
           },
           runningMode: 'VIDEO',
           numFaces: 1,
-          outputFaceBlendshapes: false,
+          outputFaceBlendshapes: true,
           outputFacialTransformationMatrixes: false,
         });
+      };
 
+      try {
+        const landmarker = await createLandmarker('GPU');
         if (cancelled) {
           landmarker.close();
           return;
@@ -312,16 +406,7 @@ export function useEyeContact(
         setMetrics((prev) => ({ ...prev, status: 'active' }));
       } catch {
         try {
-          const vision = await FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_CDN);
-          if (cancelled) return;
-          const landmarker = await FaceLandmarker.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetPath: FACE_LANDMARKER_MODEL,
-              delegate: 'CPU',
-            },
-            runningMode: 'VIDEO',
-            numFaces: 1,
-          });
+          const landmarker = await createLandmarker('CPU');
           if (cancelled) {
             landmarker.close();
             return;
@@ -373,9 +458,10 @@ export function useEyeContact(
         try {
           const result = landmarker.detectForVideo(video, now);
           const face = result.faceLandmarks?.[0];
+          const blendCategories = result.faceBlendshapes?.[0]?.categories;
 
           if (face && face.length > 0) {
-            const raw = extractRawGaze(face);
+            const raw = extractRawGaze(face, blendCategories);
             lastRawRef.current = raw;
 
             const { isLooking, direction, offsetX, offsetY } = evaluateStrictGaze(
@@ -383,10 +469,10 @@ export function useEyeContact(
               calibrationRef.current
             );
 
-            // Very short window (6 frames ~0.2s) — ignores a quick blink, catches every real glance away
+            // Short window (5 frames ~0.16s) ignores blinks while catching every real glance away
             const win = recentWindowRef.current;
             win.push(isLooking);
-            if (win.length > 6) win.shift();
+            if (win.length > 5) win.shift();
 
             const recentLookingCount = win.filter(Boolean).length;
             const smoothed = recentLookingCount / win.length >= 0.6;
@@ -402,7 +488,6 @@ export function useEyeContact(
               lastStateChangeRef.current = now;
             }
 
-            // Track sustained look-away duration and horizontal reading saccades
             let currentAwayMs = 0;
             let isReadingNow = false;
 
@@ -410,20 +495,19 @@ export function useEyeContact(
               if (awayStartMsRef.current === null) {
                 awayStartMsRef.current = now;
                 awayDirectionRef.current = direction === 'lens' ? 'down' : direction;
-                awayIrisXHistoryRef.current = [raw.irisX];
+                awayGazeXHistoryRef.current = [raw.gazeX];
               } else {
                 currentAwayMs = now - awayStartMsRef.current;
-                awayIrisXHistoryRef.current.push(raw.irisX);
-                if (awayIrisXHistoryRef.current.length > 45) {
-                  awayIrisXHistoryRef.current.shift();
+                awayGazeXHistoryRef.current.push(raw.gazeX);
+                if (awayGazeXHistoryRef.current.length > 45) {
+                  awayGazeXHistoryRef.current.shift();
                 }
 
-                // Detect horizontal eye sweep (script reading pattern) while looking off-lens > 1.2s
+                // Horizontal eye sweep while looking away > 1.2s = reading text on screen
                 if (currentAwayMs >= SUSTAINED_AWAY_MS) {
-                  const xs = awayIrisXHistoryRef.current;
+                  const xs = awayGazeXHistoryRef.current;
                   const spread = Math.max(...xs) - Math.min(...xs);
-                  // Significant side-to-side scan while looking down/away = likely reading text
-                  if (spread > 0.045) {
+                  if (spread > 0.14) {
                     isReadingNow = true;
                     scriptReadingDetectedRef.current = true;
                   }
@@ -433,9 +517,9 @@ export function useEyeContact(
               const durationMs = now - awayStartMsRef.current;
               if (durationMs >= SUSTAINED_AWAY_MS) {
                 const dir = awayDirectionRef.current;
-                const xs = awayIrisXHistoryRef.current;
+                const xs = awayGazeXHistoryRef.current;
                 const spread = xs.length > 1 ? Math.max(...xs) - Math.min(...xs) : 0;
-                const readingFlag = spread > 0.045;
+                const readingFlag = spread > 0.14;
                 if (dir !== 'lens') {
                   eventsRef.current.push({
                     startMs: Math.max(
@@ -454,7 +538,7 @@ export function useEyeContact(
                 );
               }
               awayStartMsRef.current = null;
-              awayIrisXHistoryRef.current = [];
+              awayGazeXHistoryRef.current = [];
             }
 
             if (now - lastUiUpdateRef.current > 90) {
