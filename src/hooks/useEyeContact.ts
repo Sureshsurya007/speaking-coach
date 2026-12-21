@@ -185,14 +185,12 @@ function evaluateStrictGaze(
   const dYaw = raw.headYaw - baseYaw;
 
   if (raw.source === 'blendshapes') {
-    // Tight thresholds tuned for true eye-to-lens contact:
-    // - Sideways eye look > 0.22 (catches glancing at chat/notes on left or right)
-    // - Downward eye look > 0.30 (catches reading text below the camera on screen)
-    // - Upward eye look > 0.34
-    // - Turned head yaw > 0.24
-    const horizThresh = calibration ? 0.18 : 0.22;
-    const downThresh = calibration ? 0.24 : 0.30;
-    const upThresh = calibration ? 0.28 : 0.34;
+    // MediaPipe's eyeLookDown baseline naturally sits around 0.20–0.50 on laptop webcams
+    // (relaxed upper eyelids read as slight "down"), while actually reading the screen
+    // pushes eyeLookDown to 0.60–0.90+. Sideways eye glance stays strictly low (< 0.20).
+    const horizThresh = calibration ? 0.18 : 0.21;
+    const downThresh = calibration ? 0.24 : 0.58;
+    const upThresh = calibration ? 0.28 : 0.45;
     const yawThresh = calibration ? 0.20 : 0.24;
 
     const effHoriz = Math.abs(dx);
@@ -207,7 +205,7 @@ function evaluateStrictGaze(
 
     let direction: GazeDirection = 'lens';
     if (!isLooking) {
-      if (isSideways && effHoriz >= effDown) {
+      if (isSideways && effHoriz >= Math.max(0, effDown - 0.35)) {
         direction = (dx !== 0 ? dx : dYaw) < 0 ? 'right' : 'left';
       } else if (isDown) {
         direction = 'down';
@@ -218,12 +216,14 @@ function evaluateStrictGaze(
       }
     }
 
-    // Scale reticle dot smoothly so locked eyes sit dead-center inside the dashed green ring
+    // Center the reticle dot vertically on natural straight-ahead resting gaze
+    const visualDy = calibration ? dy : dy - 0.28;
+
     return {
       isLooking,
       direction,
-      offsetX: Math.max(-1, Math.min(1, -dx * 2.2)),
-      offsetY: Math.max(-1, Math.min(1, dy * 1.9)),
+      offsetX: Math.max(-1, Math.min(1, -dx * 2.4)),
+      offsetY: Math.max(-1, Math.min(1, visualDy * 1.8)),
     };
   }
 

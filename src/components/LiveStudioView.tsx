@@ -639,7 +639,17 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
 
         {/* Right Floating HUD Rail: Eye Contact & Mic */}
         <div className="hud-rail hud-rail-right">
-          <div className="hud-card hud-eye-card">
+          <div
+            className={`hud-card hud-eye-card ${
+              eyeMetrics.status === 'active' && eyeMetrics.hasSamples
+                ? eyeMetrics.isLooking
+                  ? 'hud-eye-good'
+                  : eyeMetrics.awayDurationSec >= 1.2
+                  ? 'hud-eye-bad'
+                  : ''
+                : ''
+            }`}
+          >
             <div className="hud-card-head">
               {eyeMetrics.isLooking ? <Eye size={14} /> : <EyeOff size={14} />}
               <span>EYE CONTACT</span>
