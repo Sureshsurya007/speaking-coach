@@ -624,6 +624,13 @@ body,
   box-shadow: 0 0 12px var(--rose);
 }
 
+.hud-delta-readout {
+  margin-top: 5px;
+  font-size: 0.58rem;
+  color: rgba(226, 232, 240, 0.55);
+  letter-spacing: 0.02em;
+}
+
 .calibrate-btn {
   margin-top: 8px;
   width: 100%;

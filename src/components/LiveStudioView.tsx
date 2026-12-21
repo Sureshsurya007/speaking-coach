@@ -303,11 +303,12 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
     };
   }, [attachStream, openCamera]);
 
-  // 3-2-1 countdown once media stream is ready
+  // 3-2-1 countdown once media stream is ready — auto-calibrates eye-to-lens baseline on GO!
   useEffect(() => {
     if (!stream || countdown === null) return;
     if (countdown <= 0) {
       setCountdown(null);
+      calibrateEye(); // locks exact personal eye-to-camera lens baseline
       resetEye();
       resetSpeech();
       timelineRef.current = [];
@@ -315,9 +316,9 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
       setIsRecording(true);
       return;
     }
-    const timer = window.setTimeout(() => setCountdown(countdown - 1), 800);
+    const timer = window.setTimeout(() => setCountdown(countdown - 1), 950);
     return () => window.clearTimeout(timer);
-  }, [stream, countdown, resetEye, resetSpeech]);
+  }, [stream, countdown, calibrateEye, resetEye, resetSpeech]);
 
   // Elapsed timer + timeline sampler (every 2s)
   useEffect(() => {
@@ -540,7 +541,9 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
           <div className="countdown-overlay">
             <div className="countdown-ring">
               <span className="countdown-num">{countdown > 0 ? countdown : 'GO'}</span>
-              <span className="countdown-sub">Look at your webcam lens</span>
+              <span className="countdown-sub">
+                Stare directly into your webcam lens to auto-calibrate
+              </span>
             </div>
           </div>
         )}
@@ -728,14 +731,19 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
             </div>
 
             {eyeMetrics.status === 'active' && (
-              <button
-                type="button"
-                className="calibrate-btn"
-                onClick={calibrateEye}
-                title="Look straight at your webcam lens and click to lock exact baseline"
-              >
-                {eyeMetrics.isCalibrated ? 'Recalibrate Lens' : 'Calibrate Lens'}
-              </button>
+              <>
+                <div className="hud-delta-readout mono">
+                  {eyeMetrics.isCalibrated ? 'Calibrated' : 'Uncalibrated'} · ΔH {eyeMetrics.deltaH.toFixed(2)} · ΔV {eyeMetrics.deltaV.toFixed(2)}
+                </div>
+                <button
+                  type="button"
+                  className="calibrate-btn"
+                  onClick={calibrateEye}
+                  title="Stare straight into your webcam lens and click to lock exact eye-to-lens zero point"
+                >
+                  {eyeMetrics.isCalibrated ? 'Recalibrate Lens' : 'Calibrate Lens'}
+                </button>
+              </>
             )}
 
             {eyeMetrics.screenLookCount > 0 && (
