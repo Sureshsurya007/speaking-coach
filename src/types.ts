@@ -63,6 +63,13 @@ export interface AiFeedback {
   generatedAt: string;
 }
 
+export interface GazeAwayEvent {
+  startMs: number;
+  durationMs: number;
+  direction: 'down' | 'left' | 'right' | 'up';
+  isReadingPattern?: boolean;
+}
+
 export interface SessionSummary {
   id: string;
   createdAt: string;
@@ -81,6 +88,10 @@ export interface SessionSummary {
   longestPauseSec: number;
   eyeContactPct: number;
   gazeShifts: number;
+  screenLookCount?: number;
+  longestLookAwaySec?: number;
+  scriptReadingDetected?: boolean;
+  gazeAwayEvents?: GazeAwayEvent[];
   scores: CategoryScores;
   insights: CoachingInsight[];
   transcript: TranscriptSegment[];

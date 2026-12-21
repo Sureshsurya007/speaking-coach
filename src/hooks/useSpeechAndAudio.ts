@@ -5,12 +5,15 @@ import { countWords, detectFillers } from '../utils/fillerDetector';
 interface SpeechRecognitionInstance {
   continuous: boolean;
   interimResults: boolean;
+  maxAlternatives: number;
   lang: string;
+  onstart: (() => void) | null;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((event: { error: string }) => void) | null;
+  onerror: ((event: { error: string; message?: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
   stop: () => void;
+  abort: () => void;
 }
 
 interface SpeechRecognitionEventLike {
@@ -31,8 +34,17 @@ declare global {
   }
 }
 
+export type SpeechEngineStatus =
+  | 'idle'
+  | 'listening'
+  | 'restarting'
+  | 'error'
+  | 'unsupported';
+
 export interface SpeechAudioState {
   speechSupported: boolean;
+  speechStatus: SpeechEngineStatus;
+  speechError: string | null;
   transcript: TranscriptSegment[];
   interimText: string;
   wordCount: number;
@@ -45,6 +57,13 @@ export interface SpeechAudioState {
   isSpeakingNow: boolean;
   currentSilenceSec: number;
   pauses: PauseEvent[];
+}
+
+function getSpeechLang(): string {
+  if (typeof navigator !== 'undefined' && navigator.language?.startsWith('en')) {
+    return navigator.language;
+  }
+  return 'en-US';
 }
 
 export function useSpeechAndAudio(options: {
@@ -60,6 +79,8 @@ export function useSpeechAndAudio(options: {
 
   const [state, setState] = useState<SpeechAudioState>({
     speechSupported,
+    speechStatus: speechSupported ? 'idle' : 'unsupported',
+    speechError: null,
     transcript: [],
     interimText: '',
     wordCount: 0,
@@ -76,10 +97,12 @@ export function useSpeechAndAudio(options: {
 
   const startTimeRef = useRef<number>(0);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const restartTimerRef = useRef<number | null>(null);
   const isRecordingRef = useRef(isRecording);
   isRecordingRef.current = isRecording;
 
   const finalSegmentsRef = useRef<TranscriptSegment[]>([]);
+  const lastInterimRef = useRef<string>('');
   const wordTimestampsRef = useRef<number[]>([]);
   const lastFillerCountRef = useRef(0);
   const fillerFlashIdRef = useRef(0);
@@ -93,9 +116,42 @@ export function useSpeechAndAudio(options: {
   const lastSpeechEndMsRef = useRef<number>(0);
   const audioLevelRef = useRef(0);
 
+  const commitInterimAsFinal = useCallback(() => {
+    const text = lastInterimRef.current.trim();
+    if (!text) return;
+    const relNow = Math.max(0, Math.round(performance.now() - (startTimeRef.current || performance.now())));
+    const lastPause = pausesRef.current[pausesRef.current.length - 1];
+    const attachPause =
+      lastPause && relNow - (lastPause.startMs + lastPause.durationMs) < 3500
+        ? lastPause.durationMs
+        : undefined;
+
+    finalSegmentsRef.current.push({
+      id: `seg-flush-${Date.now()}-${finalSegmentsRef.current.length}`,
+      text,
+      startMs: Math.max(0, relNow - text.length * 60),
+      endMs: relNow,
+      isFinal: true,
+      pauseBeforeMs: attachPause,
+    });
+    lastInterimRef.current = '';
+  }, []);
+
+  /**
+   * Returns a guaranteed up-to-date snapshot of transcript & pauses when finishing.
+   */
+  const getFinalSnapshot = useCallback(() => {
+    commitInterimAsFinal();
+    return {
+      transcript: [...finalSegmentsRef.current],
+      pauses: [...pausesRef.current],
+    };
+  }, [commitInterimAsFinal]);
+
   const reset = useCallback(() => {
     startTimeRef.current = performance.now();
     finalSegmentsRef.current = [];
+    lastInterimRef.current = '';
     wordTimestampsRef.current = [];
     lastFillerCountRef.current = 0;
     pausesRef.current = [];
@@ -104,6 +160,7 @@ export function useSpeechAndAudio(options: {
     lastSpeechEndMsRef.current = 0;
     setState((prev) => ({
       ...prev,
+      speechError: null,
       transcript: [],
       interimText: '',
       wordCount: 0,
@@ -120,14 +177,15 @@ export function useSpeechAndAudio(options: {
   }, []);
 
   const recomputeTextMetrics = useCallback((interim: string) => {
+    lastInterimRef.current = interim;
     const now = performance.now();
-    const elapsedMin = Math.max((now - startTimeRef.current) / 60000, 1 / 60);
+    const base = startTimeRef.current || now;
+    const elapsedMin = Math.max((now - base) / 60000, 1 / 60);
 
     const finalText = finalSegmentsRef.current.map((s) => s.text).join(' ');
     const combined = `${finalText} ${interim}`.trim();
     const totalWords = countWords(combined);
 
-    // Track word timestamps lazily for rolling 15s WPM
     while (wordTimestampsRef.current.length < totalWords) {
       wordTimestampsRef.current.push(now);
     }
@@ -137,14 +195,12 @@ export function useSpeechAndAudio(options: {
     const rollingWpm = elapsedMin < 0.05 ? 0 : Math.round(recentWords / Math.max(windowMin, 0.05));
     const avgWpm = elapsedMin < 0.05 ? 0 : Math.round(totalWords / elapsedMin);
 
-    // Blend rolling and average for smooth HUD reading
     const liveWpm = totalWords < 4 ? avgWpm : Math.round(rollingWpm * 0.65 + avgWpm * 0.35);
 
     const { total: fillerCount, breakdown: fillerBreakdown } = detectFillers(combined);
 
     let latestFiller: { phrase: string; id: number } | null = null;
     if (fillerCount > lastFillerCountRef.current) {
-      // Pick whichever filler increased or most common
       const entries = Object.entries(fillerBreakdown);
       const newestPhrase = entries[entries.length - 1]?.[0] ?? 'filler';
       fillerFlashIdRef.current += 1;
@@ -185,8 +241,14 @@ export function useSpeechAndAudio(options: {
 
     startTimeRef.current = startTimeRef.current || performance.now();
 
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new AudioCtx();
+    // Ensure AudioContext is resumed after autoplay policies
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
     audioCtxRef.current = ctx;
 
     const source = ctx.createMediaStreamSource(stream);
@@ -196,7 +258,7 @@ export function useSpeechAndAudio(options: {
     source.connect(analyser);
 
     const buffer = new Uint8Array(analyser.fftSize);
-    const SPEECH_THRESHOLD = 9; // gentle RMS level on 0..100 scale
+    const SPEECH_THRESHOLD = 9;
     const MIN_PAUSE_MS = 650;
 
     vadIntervalRef.current = window.setInterval(() => {
@@ -238,7 +300,6 @@ export function useSpeechAndAudio(options: {
           ? Number(((now - silenceStartRef.current) / 1000).toFixed(1))
           : 0;
 
-      // Also decay live WPM smoothly if the user stays quiet
       const elapsedMin = Math.max((now - startTimeRef.current) / 60000, 1 / 60);
       const totalWords = wordTimestampsRef.current.length;
       const recentWords = wordTimestampsRef.current.filter((ts) => ts >= now - 15000).length;
@@ -267,92 +328,181 @@ export function useSpeechAndAudio(options: {
     };
   }, [stream, isRecording, pauseThresholdMs]);
 
-  // Web Speech API Transcription
+  // Web Speech API Transcription with safe delayed auto-restart & error surfacing
   useEffect(() => {
     if (!isRecording || !speechSupported) {
+      if (restartTimerRef.current) {
+        window.clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
+      }
       if (recognitionRef.current) {
         try {
+          recognitionRef.current.onend = null;
           recognitionRef.current.stop();
         } catch {
           // ignore
         }
         recognitionRef.current = null;
       }
+      if (!isRecording && speechSupported) {
+        setState((prev) => ({ ...prev, speechStatus: 'idle' }));
+      }
       return;
     }
 
-    const RecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const RecognitionCtor =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!RecognitionCtor) return;
 
-    const recognition = new RecognitionCtor();
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.lang = 'en-US';
+    let cancelled = false;
+    let fatalError = false;
 
-    recognition.onresult = (event) => {
-      let interim = '';
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const res = event.results[i];
-        const text = res[0]?.transcript ?? '';
-        if (res.isFinal) {
-          const trimmed = text.trim();
-          if (trimmed) {
-            const relNow = Math.max(0, Math.round(performance.now() - startTimeRef.current));
-            const lastPause = pausesRef.current[pausesRef.current.length - 1];
-            const attachPause =
-              lastPause && relNow - (lastPause.startMs + lastPause.durationMs) < 3500
-                ? lastPause.durationMs
-                : undefined;
+    const createAndStart = () => {
+      if (cancelled || !isRecordingRef.current || fatalError) return;
 
-            finalSegmentsRef.current.push({
-              id: `seg-${Date.now()}-${i}`,
-              text: trimmed,
-              startMs: Math.max(0, relNow - trimmed.length * 60),
-              endMs: relNow,
-              isFinal: true,
-              pauseBeforeMs: attachPause,
-            });
+      const recognition = new RecognitionCtor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+      recognition.lang = getSpeechLang();
+
+      recognition.onstart = () => {
+        if (!cancelled) {
+          setState((prev) => ({
+            ...prev,
+            speechStatus: 'listening',
+            speechError: null,
+          }));
+        }
+      };
+
+      recognition.onresult = (event) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const res = event.results[i];
+          const text = res[0]?.transcript ?? '';
+          if (res.isFinal) {
+            const trimmed = text.trim();
+            if (trimmed) {
+              const relNow = Math.max(
+                0,
+                Math.round(performance.now() - (startTimeRef.current || performance.now()))
+              );
+              const lastPause = pausesRef.current[pausesRef.current.length - 1];
+              const attachPause =
+                lastPause && relNow - (lastPause.startMs + lastPause.durationMs) < 3500
+                  ? lastPause.durationMs
+                  : undefined;
+
+              finalSegmentsRef.current.push({
+                id: `seg-${Date.now()}-${i}`,
+                text: trimmed,
+                startMs: Math.max(0, relNow - trimmed.length * 60),
+                endMs: relNow,
+                isFinal: true,
+                pauseBeforeMs: attachPause,
+              });
+            }
+          } else {
+            interim += text;
           }
-        } else {
-          interim += text;
         }
-      }
-      recomputeTextMetrics(interim.trim());
-    };
+        recomputeTextMetrics(interim.trim());
+      };
 
-    recognition.onerror = (event) => {
-      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-        isRecordingRef.current = false;
-      }
-    };
-
-    recognition.onend = () => {
-      if (isRecordingRef.current) {
-        try {
-          recognition.start();
-        } catch {
-          // ignore rapid restart error
+      recognition.onerror = (event) => {
+        const code = event.error;
+        if (code === 'no-speech' || code === 'aborted') {
+          // Benign; onend will safely restart
+          return;
         }
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          fatalError = true;
+          setState((prev) => ({
+            ...prev,
+            speechStatus: 'error',
+            speechError: 'Microphone speech permission blocked. Allow mic access in browser settings.',
+          }));
+          return;
+        }
+        if (code === 'audio-capture') {
+          setState((prev) => ({
+            ...prev,
+            speechStatus: 'error',
+            speechError: 'No active microphone found for speech recognition.',
+          }));
+          return;
+        }
+        if (code === 'network') {
+          setState((prev) => ({
+            ...prev,
+            speechStatus: 'error',
+            speechError: 'Browser speech service network error (try Chrome/Edge or check internet/adblocker).',
+          }));
+          return;
+        }
+        setState((prev) => ({
+          ...prev,
+          speechStatus: 'error',
+          speechError: `Speech error: ${code}`,
+        }));
+      };
+
+      recognition.onend = () => {
+        // Save any pending interim phrase so nothing gets dropped on auto-restart
+        if (lastInterimRef.current.trim()) {
+          commitInterimAsFinal();
+          recomputeTextMetrics('');
+        }
+        if (cancelled || !isRecordingRef.current || fatalError) return;
+
+        setState((prev) => ({ ...prev, speechStatus: 'restarting' }));
+        // Delay restart slightly so Chrome doesn't throw InvalidStateError or silently die
+        restartTimerRef.current = window.setTimeout(() => {
+          createAndStart();
+        }, 220);
+      };
+
+      recognitionRef.current = recognition;
+      try {
+        recognition.start();
+      } catch {
+        // Retry once after a short delay
+        restartTimerRef.current = window.setTimeout(() => {
+          if (!cancelled && isRecordingRef.current && !fatalError) {
+            try {
+              recognition.start();
+            } catch {
+              setState((prev) => ({
+                ...prev,
+                speechStatus: 'error',
+                speechError: 'Could not start speech recognition. Reload and try again.',
+              }));
+            }
+          }
+        }, 350);
       }
     };
 
-    try {
-      recognition.start();
-    } catch {
-      // ignore if already started
-    }
-    recognitionRef.current = recognition;
+    createAndStart();
 
     return () => {
-      try {
-        recognition.onend = null;
-        recognition.stop();
-      } catch {
-        // ignore
+      cancelled = true;
+      if (restartTimerRef.current) {
+        window.clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
       }
-      recognitionRef.current = null;
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.onend = null;
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
+        }
+        recognitionRef.current = null;
+      }
     };
-  }, [isRecording, speechSupported, recomputeTextMetrics]);
+  }, [isRecording, speechSupported, recomputeTextMetrics, commitInterimAsFinal]);
 
-  return { state, reset, audioLevelRef };
+  return { state, reset, getFinalSnapshot, audioLevelRef };
 }

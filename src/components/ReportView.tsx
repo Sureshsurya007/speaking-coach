@@ -307,7 +307,10 @@ export const ReportView: React.FC<ReportViewProps> = ({
             <div className="metric-val mono">
               {session.eyeContactPct}% <small>on lens</small>
             </div>
-            <div className="metric-sub">{session.gazeShifts} gaze shifts detected</div>
+            <div className="metric-sub">
+              {session.screenLookCount ?? 0} sustained &gt;1.2s · longest {(session.longestLookAwaySec ?? 0).toFixed(1)}s
+              {session.scriptReadingDetected ? ' · Script?' : ''}
+            </div>
           </div>
         </div>
       </div>

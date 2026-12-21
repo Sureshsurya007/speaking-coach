@@ -98,12 +98,18 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
   const timelineRef = useRef<TimeSeriesPoint[]>([]);
   const startMsRef = useRef<number>(0);
 
-  const { metrics: eyeMetrics, reset: resetEye } = useEyeContact(
-    videoRef,
-    Boolean(stream)
-  );
+  const {
+    metrics: eyeMetrics,
+    reset: resetEye,
+    calibrate: calibrateEye,
+    getFinalGazeSnapshot,
+  } = useEyeContact(videoRef, Boolean(stream));
 
-  const { state: speech, reset: resetSpeech } = useSpeechAndAudio({
+  const {
+    state: speech,
+    reset: resetSpeech,
+    getFinalSnapshot,
+  } = useSpeechAndAudio({
     stream,
     isRecording,
     pauseThresholdMs: settings.pauseThresholdMs,
@@ -348,6 +354,9 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
 
   const handleFinish = () => {
     setIsRecording(false);
+    const { transcript: finalTranscript, pauses: finalPauses } = getFinalSnapshot();
+    const gazeSnap = getFinalGazeSnapshot();
+
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -355,25 +364,18 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
       stream.getTracks().forEach((t) => t.stop());
     }
 
-    const finalTranscript = [...speech.transcript];
-    if (speech.interimText.trim()) {
-      finalTranscript.push({
-        id: `seg-final-${Date.now()}`,
-        text: speech.interimText.trim(),
-        startMs: Math.max(0, Math.round(elapsedSec * 1000 - 2000)),
-        endMs: Math.round(elapsedSec * 1000),
-        isFinal: true,
-      });
-    }
-
     const summary = buildSessionSummary({
       question,
       durationSec: Math.max(elapsedSec, 1),
       transcript: finalTranscript,
-      pauses: speech.pauses,
+      pauses: finalPauses,
       timeline: timelineRef.current,
-      eyeContactPct: eyeMetrics.eyeContactPct,
-      gazeShifts: eyeMetrics.gazeShifts,
+      eyeContactPct: gazeSnap.eyeContactPct,
+      gazeShifts: gazeSnap.gazeShifts,
+      screenLookCount: gazeSnap.screenLookCount,
+      longestLookAwaySec: gazeSnap.longestLookAwaySec,
+      scriptReadingDetected: gazeSnap.scriptReadingDetected,
+      gazeAwayEvents: gazeSnap.gazeAwayEvents,
       settings,
     });
 
@@ -444,10 +446,31 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
         {/* Subtle edge vignette so HUD glass reads cleanly */}
         <div className="video-vignette" />
 
-        {/* Subtle gaze alignment border pulse when looking away */}
+        {/* Gaze alignment border pulse: amber on quick glance, rose when reading screen > 1.2s */}
         {isRecording && eyeMetrics.status === 'active' && !eyeMetrics.isLooking && (
-          <div className="gaze-alert-frame" />
+          <div
+            className={`gaze-alert-frame ${
+              eyeMetrics.awayDurationSec >= 1.2 ? 'gaze-alert-severe' : ''
+            }`}
+          />
         )}
+
+        {/* Sustained Screen-Reading Alert Banner */}
+        {isRecording &&
+          eyeMetrics.status === 'active' &&
+          !eyeMetrics.isLooking &&
+          eyeMetrics.awayDurationSec >= 1.2 && (
+            <div className="gaze-warning-toast">
+              <EyeOff size={15} />
+              <span>
+                {eyeMetrics.isReadingScript
+                  ? `Possible script reading (${eyeMetrics.awayDurationSec.toFixed(1)}s)`
+                  : eyeMetrics.gazeDirection === 'down'
+                  ? `Looking at screen (${eyeMetrics.awayDurationSec.toFixed(1)}s) — look at lens`
+                  : `Looking ${eyeMetrics.gazeDirection} (${eyeMetrics.awayDurationSec.toFixed(1)}s) — look at lens`}
+              </span>
+            </div>
+          )}
 
         {/* Top HUD Bar */}
         <div className="hud-top">
@@ -655,8 +678,8 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
                 />
               </svg>
               <div className="eye-gauge-center mono">
-                {eyeMetrics.status === 'initializing'
-                  ? '…'
+                {eyeMetrics.status === 'initializing' || !eyeMetrics.hasSamples
+                  ? '—'
                   : `${eyeMetrics.eyeContactPct}%`}
               </div>
             </div>
@@ -667,7 +690,13 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
               <div className="gaze-crosshair-v" />
               <div className="gaze-target-ring" />
               <div
-                className={`gaze-dot ${eyeMetrics.isLooking ? 'gaze-dot-on' : 'gaze-dot-off'}`}
+                className={`gaze-dot ${
+                  eyeMetrics.isLooking
+                    ? 'gaze-dot-on'
+                    : eyeMetrics.awayDurationSec >= 1.2
+                    ? 'gaze-dot-severe'
+                    : 'gaze-dot-off'
+                }`}
                 style={{
                   transform: `translate(${eyeMetrics.gazeOffset.x * 28}px, ${
                     eyeMetrics.gazeOffset.y * 16
@@ -681,8 +710,30 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
               {eyeMetrics.status === 'unavailable' && 'Gaze model unavailable'}
               {eyeMetrics.status === 'no-face' && 'Center your face in frame'}
               {eyeMetrics.status === 'active' &&
-                (eyeMetrics.isLooking ? 'Locked on lens' : 'Glancing away')}
+                (eyeMetrics.isLooking
+                  ? 'Locked on lens'
+                  : eyeMetrics.awayDurationSec >= 1.2
+                  ? `${eyeMetrics.gazeDirection === 'down' ? 'Screen ↓' : eyeMetrics.gazeDirection.toUpperCase()} · ${eyeMetrics.awayDurationSec.toFixed(1)}s`
+                  : `Glance ${eyeMetrics.gazeDirection}`)}
             </div>
+
+            {eyeMetrics.status === 'active' && (
+              <button
+                type="button"
+                className="calibrate-btn"
+                onClick={calibrateEye}
+                title="Look straight at your webcam lens and click to lock exact baseline"
+              >
+                {eyeMetrics.isCalibrated ? 'Recalibrate Lens' : 'Calibrate Lens'}
+              </button>
+            )}
+
+            {eyeMetrics.screenLookCount > 0 && (
+              <div className="hud-screen-count">
+                {eyeMetrics.screenLookCount}× away &gt;1.2s
+                {eyeMetrics.scriptReadingDetected ? ' · script?' : ''}
+              </div>
+            )}
           </div>
 
           {/* Live Mic Meter */}
@@ -713,9 +764,26 @@ export const LiveStudioView: React.FC<LiveStudioViewProps> = ({
           </div>
         )}
 
-        {/* Bottom Live Captions Bar */}
+        {/* Bottom Live Captions Bar with speech engine status diagnostics */}
         {settings.showLiveTranscript && speech.speechSupported && (
           <div className="hud-captions">
+            <div className="caption-status-row">
+              <span
+                className={`speech-status-dot ${
+                  speech.speechStatus === 'listening'
+                    ? 'dot-live'
+                    : speech.speechStatus === 'error'
+                    ? 'dot-err'
+                    : 'dot-wait'
+                }`}
+              />
+              <span className="speech-status-text">
+                {speech.speechStatus === 'listening' && 'Live transcription active'}
+                {speech.speechStatus === 'restarting' && 'Reconnecting speech…'}
+                {speech.speechStatus === 'idle' && 'Speech standby'}
+                {speech.speechStatus === 'error' && (speech.speechError || 'Speech error')}
+              </span>
+            </div>
             {captionTokens.length === 0 ? (
               <span className="hud-muted">
                 Start speaking—your live transcript will appear here with filler words highlighted…

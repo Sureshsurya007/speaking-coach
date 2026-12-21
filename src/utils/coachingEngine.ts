@@ -2,6 +2,7 @@ import type {
   CategoryScores,
   CoachSettings,
   CoachingInsight,
+  GazeAwayEvent,
   InterviewQuestion,
   PauseEvent,
   SessionSummary,
@@ -83,6 +84,9 @@ export function generateCoachingInsights(params: {
   longestPauseSec: number;
   eyeContactPct: number;
   gazeShifts: number;
+  screenLookCount?: number;
+  longestLookAwaySec?: number;
+  scriptReadingDetected?: boolean;
   durationSec: number;
   wordCount: number;
   settings: CoachSettings;
@@ -96,6 +100,9 @@ export function generateCoachingInsights(params: {
     longestPauseSec,
     eyeContactPct,
     gazeShifts,
+    screenLookCount = 0,
+    longestLookAwaySec = 0,
+    scriptReadingDetected = false,
     durationSec,
     wordCount,
     settings,
@@ -190,32 +197,50 @@ export function generateCoachingInsights(params: {
     });
   }
 
-  // 4. Eye Contact
-  if (eyeContactPct >= 75) {
+  // 4. Eye Contact (strict eye-to-camera + screen/script reading check)
+  if (scriptReadingDetected) {
+    insights.push({
+      id: 'eye-script',
+      area: 'Eye Contact',
+      severity: 'warning',
+      title: `Possible script reading detected (${screenLookCount} look-aways >1.2s)`,
+      detail: `Your eyes moved side-to-side while looking off-camera (longest glance: ${longestLookAwaySec.toFixed(1)}s). Recruiters quickly notice when candidates read full sentences from the screen.`,
+      drill: 'Switch from full scripts to 3 short bullet words placed right below the webcam lens, then deliver each point looking straight at the lens.',
+    });
+  } else if (screenLookCount >= 3 || longestLookAwaySec >= 3.0) {
+    insights.push({
+      id: 'eye-screen-long',
+      area: 'Eye Contact',
+      severity: 'warning',
+      title: `Sustained screen glances (${screenLookCount}× over 1.2s, longest ${longestLookAwaySec.toFixed(1)}s)`,
+      detail: `Brief 1-second glances are natural, but holding gaze on the screen for ${longestLookAwaySec.toFixed(1)}s breaks eye-to-camera connection with the interviewer.`,
+      drill: 'Keep glances under 1 second and immediately lock back onto the webcam lens before finishing each sentence.',
+    });
+  } else if (eyeContactPct >= 75 && screenLookCount <= 1) {
     insights.push({
       id: 'eye-good',
       area: 'Eye Contact',
       severity: 'strength',
-      title: `Strong camera presence (${Math.round(eyeContactPct)}% eye contact)`,
-      detail: 'You maintained steady, natural gaze toward the lens—this builds immediate trust in virtual interviews.',
+      title: `Strong eye-to-camera presence (${Math.round(eyeContactPct)}% on lens)`,
+      detail: 'You maintained steady, direct gaze toward the webcam lens with minimal sustained screen glances—this reads as confident and genuine.',
     });
   } else if (eyeContactPct >= 50) {
     insights.push({
       id: 'eye-mid',
       area: 'Eye Contact',
       severity: 'improve',
-      title: `Moderate eye contact (${Math.round(eyeContactPct)}%)`,
-      detail: `You shifted away ${gazeShifts} times. Looking at notes or the bottom of your screen often reads as looking away from the interviewer.`,
-      drill: 'Move your interview window/notes right beneath the webcam lens and glance back at the lens on key numbers.',
+      title: `Moderate eye-to-camera contact (${Math.round(eyeContactPct)}%)`,
+      detail: `You shifted away ${gazeShifts} times (${screenLookCount} sustained >1.2s). Looking at notes or the lower screen reads as avoiding eye contact.`,
+      drill: 'Click "Calibrate" while looking straight at your webcam lens before starting, and keep notes right beneath the camera.',
     });
   } else {
     insights.push({
       id: 'eye-low',
       area: 'Eye Contact',
       severity: 'warning',
-      title: `Low camera eye contact (${Math.round(eyeContactPct)}%)`,
-      detail: `Camera alignment dropped below 50% of the answer. Interviewers feel more connected when you look directly at the lens while stating conclusions.`,
-      drill: 'Place a tiny sticky arrow next to your camera and aim to hold gaze there during your opening and closing sentences.',
+      title: `Low eye-to-camera contact (${Math.round(eyeContactPct)}%)`,
+      detail: `Direct lens alignment stayed below 50% (longest away: ${longestLookAwaySec.toFixed(1)}s). Interviewers feel disconnected when you answer while watching the screen.`,
+      drill: 'Place a tiny visual cue right beside your webcam lens and hold gaze there during your opening and key metrics.',
     });
   }
 
@@ -251,6 +276,10 @@ export function buildSessionSummary(params: {
   timeline: TimeSeriesPoint[];
   eyeContactPct: number;
   gazeShifts: number;
+  screenLookCount?: number;
+  longestLookAwaySec?: number;
+  scriptReadingDetected?: boolean;
+  gazeAwayEvents?: GazeAwayEvent[];
   settings: CoachSettings;
   isDemo?: boolean;
 }): SessionSummary {
@@ -292,6 +321,9 @@ export function buildSessionSummary(params: {
     longestPauseSec,
     eyeContactPct: params.eyeContactPct,
     gazeShifts: params.gazeShifts,
+    screenLookCount: params.screenLookCount,
+    longestLookAwaySec: params.longestLookAwaySec,
+    scriptReadingDetected: params.scriptReadingDetected,
     durationSec: params.durationSec,
     wordCount,
     settings: params.settings,
@@ -315,6 +347,10 @@ export function buildSessionSummary(params: {
     longestPauseSec: Number(longestPauseSec.toFixed(1)),
     eyeContactPct: Math.round(params.eyeContactPct),
     gazeShifts: params.gazeShifts,
+    screenLookCount: params.screenLookCount ?? 0,
+    longestLookAwaySec: params.longestLookAwaySec ?? 0,
+    scriptReadingDetected: params.scriptReadingDetected ?? false,
+    gazeAwayEvents: params.gazeAwayEvents ?? [],
     scores,
     insights,
     transcript: params.transcript,
